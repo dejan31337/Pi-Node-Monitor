@@ -1,19 +1,83 @@
+
 import os
 import json
 import base64
 import hmac
 import uuid
+import secrets
+import time
+import threading
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
+from http.cookies import SimpleCookie
 
-PORT = int(os.getenv("PORT", "8080"))
+PORT = int(os.getenv("PORT", "18650"))
 STATUS_URL = os.getenv("NODE_STATUS_URL", "http://host.docker.internal:18765/status")
 HELPER = STATUS_URL.rsplit("/", 1)[0]
 TOKEN = os.getenv("NODE_STATUS_TOKEN", "")
-DASH_USER = os.getenv("DASHBOARD_USER", "")
-DASH_PASS = os.getenv("DASHBOARD_PASSWORD", "")
+
+DATA_DIR = os.getenv("DATA_DIR", "/data")
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        value = str(data.get("availability_uuid", "")).strip()
+
+        if value:
+            value = str(uuid.UUID(value))
+
+        return {"availability_uuid": value}
+
+    except FileNotFoundError:
+        return {"availability_uuid": ""}
+
+    except (ValueError, AttributeError):
+        return {"availability_uuid": ""}
+
+    except Exception as e:
+        print("[Pi Node Monitor] Settings read error:", e, flush=True)
+        return {"availability_uuid": ""}
+
+
+def save_settings(data):
+    value = str(data.get("availability_uuid", "")).strip()
+
+    if value:
+        try:
+            value = str(uuid.UUID(value))
+        except (ValueError, AttributeError):
+            return {
+                "ok": False,
+                "error": "Invalid UUID format"
+            }
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+
+    temporary_file = SETTINGS_FILE + ".tmp"
+
+    with open(temporary_file, "w", encoding="utf-8") as f:
+        json.dump({"availability_uuid": value}, f)
+        f.flush()
+        os.fsync(f.fileno())
+
+    os.replace(temporary_file, SETTINGS_FILE)
+
+    return {
+        "ok": True,
+        "availability_uuid": value
+    }
+
+SESSION_COOKIE = "pi_node_session"
+SESSION_TTL = 12 * 60 * 60
+SESSIONS = {}
+LOGIN_ATTEMPTS = {}
+SESSION_LOCK = threading.Lock()
 
 AVAILABILITY_URL = "https://sync.minepi.com/node-selection-stats?uuid="
 
@@ -22,7 +86,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pi Network Node Monitor · 1.0.9</title>
+<title>Pi Network Node Monitor · 1.0.16</title>
 <style>
 *{box-sizing:border-box}
 :root{color-scheme:dark;--bg:#071126;--panel:#0d1a33;--panel2:#111f3b;--line:#263b60;--text:#edf3ff;--muted:#a9bad9;--blue:#1677ff;--cyan:#20b9f3;--green:#19d58b;--purple:#8138d6;--orange:#f5a623;--red:#ff4561}
@@ -83,6 +147,94 @@ footer{color:#93a8ca;font-size:12px;padding:16px 2px 4px;border-top:1px solid va
 @media(max-width:900px){header{flex-wrap:wrap}.header-status{border-left:0;padding:0;min-width:0}.brand-copy{min-width:180px}}
 @media(max-width:650px){header{padding:17px 14px;gap:12px}.brand-mark{width:54px;height:54px;flex-basis:54px;border-width:3px;font-size:31px}.brand-copy{min-width:0}header h1{font-size:22px}.header-status{width:100%}.header-actions{width:100%}.header-actions button{flex:1}main{padding:13px 10px 22px}.panel{padding:14px}.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.stat{padding:10px}.stat-value{font-size:17px}.menu{justify-content:flex-start;gap:3px}.menu button{flex:1 1 auto;padding:9px 10px;font-size:12px}.dashboard-card{padding:13px}.dashboard-card .grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:360px){.grid,.dashboard-card .grid{grid-template-columns:1fr}}
+
+/* v1.0.10: phone navigation keeps every dashboard section visible */
+@media(max-width:650px){
+ .menu{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;padding:8px}
+ .menu button{width:100%;min-width:0;margin:0;padding:10px 7px;font-size:12px;white-space:normal;line-height:1.25}
+ #dashboardContent{grid-template-columns:minmax(0,1fr)}
+ .dashboard-card{width:100%;min-width:0}
+ .dashboard-card .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .header-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}
+ .header-actions button{width:100%;margin:0;padding:10px 7px;font-size:12px}
+ .uuid-row>*{max-width:100%}
+ #dockerLogsView .uuid-row{display:grid;grid-template-columns:1fr 1fr}
+ #dockerLogsView .uuid-row label{align-self:end}
+ #dockerLogsView .uuid-row select,#dockerLogsView .uuid-row button{width:100%;min-width:0}
+ #dockerLogsView input{width:100%!important}
+ pre{max-height:55vh;font-size:12px}
+}
+
+
+/* Responsive layout refinement */
+#dashboardContent {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: 12px;
+}
+#dashboardContent > * {
+    min-width: 0;
+    max-width: 100%;
+}
+.dashboard-card {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+.dashboard-card .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+    min-width: 0;
+}
+@media (min-width: 760px) {
+    #dashboardContent {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+@media (min-width: 1050px) {
+    #dashboardContent {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 15px;
+    }
+}
+@media (max-width: 759px) {
+    #dashboardContent {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    .dashboard-card.wide,
+    .dashboard-card.span-two {
+        grid-column: 1;
+    }
+}
+@media (max-width: 650px) {
+    main {
+        width: 100%;
+        min-width: 0;
+        padding-left: 10px;
+        padding-right: 10px;
+    }
+    #dashboardContent > .dashboard-card {
+        width: 100%;
+        min-width: 0;
+        padding: 13px;
+    }
+    .dashboard-card .grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .dashboard-card .stat-value {
+        overflow-wrap: anywhere;
+        word-break: break-word;
+    }
+    input, select, button {
+        max-width: 100%;
+    }
+}
+@media (max-width: 360px) {
+    .dashboard-card .grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
 </style>
 </head>
 <body>
@@ -141,7 +293,7 @@ footer{color:#93a8ca;font-size:12px;padding:16px 2px 4px;border-top:1px solid va
 <section id="availabilityView" class="hidden">
 <div class="panel">
 <h2>Pi Network Availability</h2>
-<p class="small">Enter your own Pi Network UUID. It is saved in this browser.</p>
+<p class="small">Enter your Pi Network UUID. It is saved permanently by this monitor.</p>
 <div class="uuid-row">
 <input id="availabilityUuid" type="text" placeholder="Enter your UUID"
 autocomplete="off" spellcheck="false">
@@ -214,11 +366,18 @@ function msg(s){
  document.getElementById("message").textContent=s;
 }
 
-async function api(path,method="GET"){
- const r=await fetch(path,{
+async function api(path,method="GET",body=null){
+ const options={
   method,
+  credentials:"same-origin",
   headers:{"Content-Type":"application/json"}
- });
+ };
+
+ if(body!==null){
+  options.body=JSON.stringify(body);
+ }
+
+ const r=await fetch(path,options);
  let d={};
  try{d=await r.json()}catch(e){}
  if(!r.ok||d.ok===false){
@@ -423,9 +582,11 @@ function addServiceOverviewGroup(){
   const status=document.createElement("div");status.className="small";status.textContent=statusText;
   if(state==="RUNNING")status.classList.add("good");if(["STOPPED","FATAL","EXITED"].includes(state))status.classList.add("bad");div.append(status);
   const actions=document.createElement("div");actions.className="service-actions";
-  for(const action of ["start","restart"]){
-   const b=document.createElement("button");b.textContent=action==="start"?"▶ Start":"↻ Restart";
+  for(const action of ["start","stop","restart"]){
+   const b=document.createElement("button");
+   b.textContent=action==="start"?"▶ Start":action==="stop"?"■ Stop":"↻ Restart";
    if(state==="RUNNING"&&action==="start")b.disabled=true;
+   if(state!=="RUNNING"&&action==="stop")b.disabled=true;
    b.onclick=()=>serviceOne(name,action);actions.append(b);
   }
   div.append(actions);group.append(div);
@@ -542,20 +703,44 @@ function isUuid(value){
  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
-function saveUuid(){
+async function saveUuid(){
  const input=document.getElementById("availabilityUuid");
  const value=input.value.trim();
 
  if(!isUuid(value)){
-  document.getElementById("availabilityMessage").textContent="Please enter a valid UUID.";
+  document.getElementById("availabilityMessage").textContent=
+   "Please enter a valid UUID.";
   return;
  }
 
- input.value=value;
- localStorage.setItem(UUID_KEY,value);
- document.getElementById("availabilityMessage").textContent="UUID saved in this browser.";
- msg("Availability UUID saved.");
+ try{
+  const result=await api(
+   "/api/config",
+   "POST",
+   {availability_uuid:value}
+  );
+
+  availabilityUuid=result.availability_uuid||"";
+  input.value=availabilityUuid;
+
+  const overview=document.getElementById("overviewUuid");
+  if(overview){
+   overview.value=availabilityUuid;
+  }
+
+  document.getElementById("availabilityMessage").textContent=
+   "UUID saved permanently on this monitor.";
+
+  msg("Availability UUID saved on the monitor.");
+
+ }catch(e){
+  document.getElementById("availabilityMessage").textContent=
+   "Could not save UUID: "+e.message;
+
+  msg("UUID save error: "+e.message);
+ }
 }
+
 
 async function loadAvailability(){
  const uuidValue=document.getElementById("availabilityUuid").value.trim();
@@ -565,11 +750,21 @@ async function loadAvailability(){
   return;
  }
 
- localStorage.setItem(UUID_KEY,uuidValue);
- document.getElementById("availabilityMessage").textContent="Loading Pi Network availability...";
+ document.getElementById("availabilityMessage").textContent=
+   "Saving UUID and loading Pi Network availability...";
 
  try{
-  const d=await api("/api/availability?uuid="+encodeURIComponent(uuidValue));
+   const saved=await api(
+    "/api/config",
+    "POST",
+    {availability_uuid:uuidValue}
+   );
+
+   availabilityUuid=saved.availability_uuid||uuidValue;
+
+   const d=await api(
+    "/api/availability?uuid="+encodeURIComponent(uuidValue)
+   );
   const stats=d.stats||{};
   const availability=Number(stats.availability);
 
@@ -631,15 +826,35 @@ async function loadLogs(){
   }
 }
 
-window.addEventListener("DOMContentLoaded",()=>{
- const saved=localStorage.getItem(UUID_KEY);
- if(saved){document.getElementById("availabilityUuid").value=saved;availabilityUuid=saved;}
+window.addEventListener("DOMContentLoaded",async()=>{
 
  const savedView=localStorage.getItem(LAST_VIEW_KEY);
- if(savedView)lastView=savedView;
+
+ if(savedView){
+  lastView=savedView;
+ }
+
+ try{
+  const config=await api("/api/config");
+
+  availabilityUuid=config.availability_uuid||"";
+
+  document.getElementById("availabilityUuid").value=
+   availabilityUuid;
+
+ }catch(e){
+  document.getElementById("availabilityMessage").textContent=
+   "Could not load saved UUID: "+e.message;
+ }
 
  showView(lastView);
+
  loadStatus();
+
+ if(availabilityUuid){
+  document.getElementById("availabilityMessage").textContent=
+   "Saved UUID loaded. Refresh availability when needed.";
+ }
 });
 </script>
 </body>
@@ -695,41 +910,168 @@ def fetch_availability(user_uuid):
         return {"ok": False, "error": str(e)}
 
 
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Pi Node Monitor · Sign in</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 50% 0,#1a3260 0,transparent 55%),#071126;color:#edf3ff;font:15px/1.5 Inter,Segoe UI,Arial,sans-serif}
+.card{width:min(100%,420px);padding:28px;background:#0d1a33;border:1px solid #263b60;border-radius:16px;box-shadow:0 18px 50px #0006}
+.mark{width:62px;height:62px;margin:0 auto 14px;border:4px solid #f5b63e;border-radius:50%;display:grid;place-items:center;color:#f5b63e;font-size:34px;font-weight:800}
+h1{text-align:center;font-size:24px;margin:0 0 5px}
+p{text-align:center;color:#a9bad9;margin:0 0 22px}
+label{display:block;margin:13px 0 6px;color:#cbd8ef;font-weight:650}
+input{width:100%;padding:13px;border:1px solid #34496d;border-radius:9px;background:#09152c;color:#fff;font-size:16px}
+button{width:100%;margin-top:20px;padding:13px;border:1px solid #2678ff;border-radius:9px;background:linear-gradient(135deg,#1265e8,#1553c6);color:#fff;font-size:15px;font-weight:750}
+.error{color:#ff8293;background:#45182a;border:1px solid #82324b;border-radius:8px;padding:10px;margin:12px 0}
+.note{text-align:center;color:#8298bc;font-size:12px;margin-top:18px}
+
+/* Responsive layout refinement */
+#dashboardContent {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: 12px;
+}
+#dashboardContent > * {
+    min-width: 0;
+    max-width: 100%;
+}
+.dashboard-card {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+.dashboard-card .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+    min-width: 0;
+}
+@media (min-width: 760px) {
+    #dashboardContent {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+@media (min-width: 1050px) {
+    #dashboardContent {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 15px;
+    }
+}
+@media (max-width: 759px) {
+    #dashboardContent {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    .dashboard-card.wide,
+    .dashboard-card.span-two {
+        grid-column: 1;
+    }
+}
+@media (max-width: 650px) {
+    main {
+        width: 100%;
+        min-width: 0;
+        padding-left: 10px;
+        padding-right: 10px;
+    }
+    #dashboardContent > .dashboard-card {
+        width: 100%;
+        min-width: 0;
+        padding: 13px;
+    }
+    .dashboard-card .grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .dashboard-card .stat-value {
+        overflow-wrap: anywhere;
+        word-break: break-word;
+    }
+    input, select, button {
+        max-width: 100%;
+    }
+}
+@media (max-width: 360px) {
+    .dashboard-card .grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+</style>
+</head>
+<body>
+<form class="card" method="post" action="/login" autocomplete="on">
+<div class="mark">π</div>
+<h1>Pi Network Node Monitor</h1>
+<p>Sign in to your node dashboard</p>
+<div class="error" id="loginError" style="display:none">{{ERROR}}</div>
+<label for="username">Username</label>
+<input id="username" name="username" type="text" autocomplete="username" required autofocus>
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+<button type="submit">Sign in</button>
+<div class="note">Private dashboard · Pi Desktop SoloHost</div>
+</form>
+<script>
+const e=document.getElementById("loginError");
+if(e.textContent.trim()){e.style.display="block";}
+</script>
+</body>
+</html>"""
+
+
 class Handler(BaseHTTPRequestHandler):
 
+    def session_token(self):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+            morsel = cookie.get(SESSION_COOKIE)
+            return morsel.value if morsel else ""
+        except Exception:
+            return ""
+
     def authorized(self):
-        if not DASH_USER and not DASH_PASS:
+        token = self.session_token()
+        if not token:
+            return False
+        now = time.time()
+        with SESSION_LOCK:
+            expiry = SESSIONS.get(token)
+            if not expiry or expiry < now:
+                SESSIONS.pop(token, None)
+                return False
+            SESSIONS[token] = now + SESSION_TTL
             return True
 
-        supplied = self.headers.get("Authorization", "")
-        if not supplied.startswith("Basic "):
-            return False
+    def cookie_secure(self):
+        forwarded = self.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
+        return forwarded == "https"
 
-        try:
-            decoded = base64.b64decode(supplied.split(" ", 1)[1]).decode()
-            user, password = decoded.split(":", 1)
-            return (
-                hmac.compare_digest(user, DASH_USER)
-                and hmac.compare_digest(password, DASH_PASS)
-            )
-        except Exception:
-            return False
-
-    def send_data(self, code, data, content_type="application/json; charset=utf-8"):
+    def send_data(self, code, data, content_type="application/json; charset=utf-8", headers=None):
         body = data if isinstance(data, bytes) else json.dumps(data).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):
-        if not self.authorized():
-            self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="Pi Node Monitor"')
-            self.end_headers()
-            return
+    def redirect(self, location, headers=None):
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
 
+    def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
 
@@ -738,6 +1080,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/health":
             return self.send_data(200, {"ok": True})
+
+        if path == "/api/config":
+            return self.send_data(
+                200,
+                {"ok": True, **load_settings()}
+            )
 
         if path == "/api/availability":
             values = parse_qs(parsed.query).get("uuid", [])
@@ -769,10 +1117,52 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_data(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self):
-        if not self.authorized():
-            return self.send_data(401, {"ok": False, "error": "Unauthorized"})
-
         path = urlparse(self.path).path
+
+        if path == "/api/config":
+            try:
+                length = int(
+                    self.headers.get("Content-Length", "0")
+                )
+
+                if length < 0 or length > 16384:
+                    return self.send_data(
+                        413,
+                        {
+                            "ok": False,
+                            "error": "Request too large"
+                        }
+                    )
+
+                payload = json.loads(
+                    self.rfile.read(length).decode("utf-8") or "{}"
+                )
+
+                if not isinstance(payload, dict):
+                    return self.send_data(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "Invalid JSON object"
+                        }
+                    )
+
+                result = save_settings(payload)
+
+                return self.send_data(
+                    200 if result.get("ok") else 400,
+                    result
+                )
+
+            except Exception as e:
+                return self.send_data(
+                    400,
+                    {
+                        "ok": False,
+                        "error": "Invalid settings request: " + str(e)
+                    }
+                )
+
         parts = path.strip("/").split("/")
 
         if len(parts) == 4 and parts[:2] == ["api", "service"]:
@@ -805,7 +1195,6 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("NODE_STATUS_TOKEN is missing")
-
-    print("Pi Node Monitor starting on port", PORT, flush=True)
+    print("Pi Node Monitor 1.0.16 starting on port", PORT, flush=True)
 
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
