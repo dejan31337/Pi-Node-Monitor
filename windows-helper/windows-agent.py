@@ -33,6 +33,8 @@ Security:
 import os
 import json
 import hmac
+import secrets
+import time
 import subprocess
 import datetime
 import threading
@@ -82,6 +84,8 @@ TOKEN = os.environ.get("NODE_STATUS_TOKEN", "").strip()
 SUPERVISOR_CONFIG = "/opt/stellar/supervisor/etc/supervisord.conf"
 
 TIMEOUT = 30
+TERMINAL_CHALLENGES = {}
+TERMINAL_CHALLENGES_LOCK = threading.Lock()
 
 MAX_LOG_LINES = 1000
 
@@ -179,10 +183,10 @@ def supervisorctl(args, timeout=TIMEOUT):
     return result
 
 
-def run_terminal_command(command):
+def terminal_command_args(command):
     """Run only explicitly approved, fixed Pi Node commands. Never uses a shell."""
     if not isinstance(command, str):
-        return {"ok": False, "error": "Command must be text", "output": ""}
+        return "", None, {"ok": False, "error": "Command must be text", "output": ""}
 
     normalized = " ".join(command.strip().split())
 
@@ -203,18 +207,53 @@ def run_terminal_command(command):
         f"docker stats {CONTAINER} --no-stream": [
             "stats", CONTAINER, "--no-stream"
         ],
+        "docker ps -a": ["ps", "-a"],
+        "wsl -v": ["__wsl__", "--version"],
+        "wsl -l -v": ["__wsl__", "--list", "--verbose"],
+        "wsl --update": ["__wsl__", "--update"],
     }
 
     args = allowed.get(normalized)
     if args is None:
-        return {
+        return normalized, None, {
             "ok": False,
             "error": "Command not allowed. Use one of the approved Pi Node commands shown in the Terminal tab.",
             "output": "",
             "command": normalized,
         }
 
-    result = docker_run(args, timeout=60)
+    return normalized, args, None
+
+def run_terminal_command(command):
+    normalized, args, error = terminal_command_args(command)
+    if error:
+        return error
+
+    if args and args[0] == "__wsl__":
+        timeout = 600 if args[1:] == ["--update"] else 60
+        try:
+            completed = subprocess.run(
+                ["wsl.exe"] + args[1:],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                shell=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            result = {
+                "ok": completed.returncode == 0,
+                "returncode": completed.returncode,
+                "stdout": completed.stdout.strip(),
+                "stderr": completed.stderr.strip(),
+            }
+        except subprocess.TimeoutExpired:
+            result = {"ok": False, "error": "WSL command timed out"}
+        except FileNotFoundError:
+            result = {"ok": False, "error": "wsl.exe not found"}
+    else:
+        result = docker_run(args, timeout=60)
     if "supervisorctl" in args and args[-1:] == ["status"] and result.get("returncode") == 3 and result.get("stdout","").strip():
         result["ok"] = True
     if not result.get("ok"):
@@ -953,7 +992,7 @@ class AgentHandler(BaseHTTPRequestHandler):
 
         parts = path.split("/")
 
-        # Fixed-command terminal. Request body: {"command": "..."}
+        # Fixed-command terminal with one-time confirmation.
         if path == "terminal":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -962,8 +1001,47 @@ class AgentHandler(BaseHTTPRequestHandler):
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 if not isinstance(payload, dict):
                     return self.send_json({"ok": False, "error": "Invalid terminal request"}, 400)
-                result = run_terminal_command(payload.get("command", ""))
-                return self.send_json(result, 200 if result.get("ok") else 400)
+
+                action = payload.get("action", "")
+                if action == "prepare":
+                    normalized, args, error = terminal_command_args(payload.get("command", ""))
+                    if error:
+                        return self.send_json(error, 400)
+                    challenge_id = secrets.token_urlsafe(32)
+                    with TERMINAL_CHALLENGES_LOCK:
+                        now = time.time()
+                        for key in list(TERMINAL_CHALLENGES):
+                            if TERMINAL_CHALLENGES[key]["expires_at"] <= now:
+                                TERMINAL_CHALLENGES.pop(key, None)
+                        TERMINAL_CHALLENGES[challenge_id] = {
+                            "command": normalized,
+                            "expires_at": now + 60,
+                        }
+                    return self.send_json({
+                        "ok": True,
+                        "challenge_id": challenge_id,
+                        "command": normalized,
+                        "expires_in": 60,
+                    }, 200)
+
+                if action == "confirm":
+                    challenge_id = payload.get("challenge_id", "")
+                    if not isinstance(challenge_id, str) or not challenge_id:
+                        return self.send_json({"ok": False, "error": "Missing confirmation challenge"}, 400)
+                    with TERMINAL_CHALLENGES_LOCK:
+                        challenge = TERMINAL_CHALLENGES.pop(challenge_id, None)
+                    if challenge is None or challenge["expires_at"] <= time.time():
+                        return self.send_json({
+                            "ok": False,
+                            "error": "Confirmation challenge is invalid, expired, or already used.",
+                        }, 403)
+                    result = run_terminal_command(challenge["command"])
+                    return self.send_json(result, 200 if result.get("ok") else 400)
+
+                return self.send_json({
+                    "ok": False,
+                    "error": "Unsupported terminal action. Use prepare or confirm.",
+                }, 400)
             except Exception as exc:
                 return self.send_json({"ok": False, "error": "Invalid terminal request: " + str(exc)}, 400)
 
